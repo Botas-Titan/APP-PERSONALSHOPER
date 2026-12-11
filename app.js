@@ -1454,6 +1454,53 @@ function openOrderModal(id) {
 
 function closeModal() { document.getElementById("orderModal").classList.add("hidden"); }
 
+/* ---------- Reparto de abonos (con vínculo para poder corregirlos) ----------
+   Cada abono nuevo lleva un "gid". Si sobra dinero, se reparte a los otros pedidos pendientes del
+   cliente (mismas entradas, mismo gid) y lo que aún sobre se anota como "credito" en el abono y se suma
+   al saldo a favor. Así, si luego se corrige o elimina el abono, TODO lo que generó se revierte. */
+const sumAb = arr => (arr || []).reduce((s, x) => s + (Number(x.monto) || 0), 0);
+// Copia de trabajo de los abonos de todos los pedidos de un cliente: { idPedido: abonos[] }
+function abonosWork(numero) {
+  const w = {};
+  ORDERS.filter(o => (o.cliente || {}).numero === numero).forEach(o => { w[o.id] = getAbonos(o).map(a => ({ ...a })); });
+  return w;
+}
+// Reparte `monto` en la copia de trabajo. Devuelve lo que sobra (→ saldo a favor).
+function repartirAbono(numero, work, monto, o) {   // o: { primero, medio, fecha, gid, tipo }
+  const pend = ORDERS.filter(x => (x.cliente || {}).numero === numero && !isArchived(x) && (x.valor || 0) - sumAb(work[x.id]) > 0)
+    .sort((a, b) => (prioridadAbono(a) - prioridadAbono(b)) || (tsMillis(a.createdAt) - tsMillis(b.createdAt)));
+  if (o.primero) { const i = pend.findIndex(x => x.id === o.primero); if (i > 0) pend.unshift(pend.splice(i, 1)[0]); }
+  let pool = monto, primera = null;
+  for (const x of pend) {
+    if (pool <= 0) break;
+    const pay = Math.min(pool, (x.valor || 0) - sumAb(work[x.id]));
+    const e = { monto: pay, fecha: o.fecha, medio: o.medio, gid: o.gid };
+    if (o.tipo) e.tipo = o.tipo;
+    (work[x.id] = work[x.id] || []).push(e);
+    if (!primera) primera = e;
+    pool -= pay;
+  }
+  if (pool > 0 && primera) primera.credito = pool;
+  return pool;
+}
+// Guarda los pedidos que cambiaron y ajusta el saldo a favor del cliente (creditoDelta puede ser negativo)
+async function guardarTrabajoAbonos(numero, work, creditoDelta) {
+  const cambiados = ORDERS.filter(o => (o.cliente || {}).numero === numero && work[o.id] && JSON.stringify(work[o.id]) !== JSON.stringify(getAbonos(o)));
+  const cli = CLIENTS.find(c => c.numero === numero);
+  const nuevoCred = (cli && creditoDelta) ? Math.max(0, (Number(cli.creditoFavor) || 0) + creditoDelta) : null;
+  if (!FIREBASE_READY) {
+    cambiados.forEach(o => { const i = ORDERS.findIndex(x => x.id === o.id); ORDERS[i].abonos = work[o.id]; ORDERS[i].abono = sumAb(work[o.id]); ORDERS[i].updatedAt = Date.now(); });
+    if (nuevoCred != null) { const ci = CLIENTS.findIndex(c => c.id === cli.id); if (ci >= 0) CLIENTS[ci].creditoFavor = nuevoCred; }
+    saveLocal(); renderAllLocal();
+    return;
+  }
+  const batch = db.batch();
+  cambiados.forEach(o => batch.update(db.collection("ordenes").doc(o.id), {
+    abonos: work[o.id], abono: sumAb(work[o.id]), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
+  if (nuevoCred != null) batch.update(db.collection("clientes").doc(cli.id), { creditoFavor: nuevoCred });
+  await batch.commit();
+}
+
 async function addAbono(id) {
   const o = ORDERS.find(x => x.id === id);
   if (!o) return;
@@ -1461,52 +1508,17 @@ async function addAbono(id) {
   if (!monto) { alert("Escribe el valor del abono."); return; }
   const medio = readMedio("nuevoAbonoMedio");
   if (!medio) { alert("Elige cómo pagó: Transferencia o Efectivo."); return; }
-  // El abono se aplica hasta cubrir el saldo del pedido; lo que sobre pasa al
-  // "saldo a favor" del cliente (para futuras compras).
-  const saldoActual = Math.max(0, saldoDe(o));
-  const paraOrden = Math.min(monto, saldoActual);
-  const excedente = monto - paraOrden;
-  const abonos = getAbonos(o).slice();
-  if (paraOrden > 0) abonos.push({ monto: paraOrden, fecha: Date.now(), medio });
-  const total = abonos.reduce((a, x) => a + (Number(x.monto) || 0), 0);
-  const cli = CLIENTS.find(c => c.numero === (o.cliente || {}).numero);
-  // El excedente se reparte primero entre los otros pedidos pendientes del cliente (mismo orden que el
-  // abono general); solo lo que sobre después queda como saldo a favor.
-  const cambios = {}; let pool = excedente;
-  if (pool > 0) {
-    const otros = ORDERS.filter(x => x.id !== id && (x.cliente || {}).numero === (o.cliente || {}).numero && !isArchived(x) && saldoDe(x) > 0)
-      .sort((a, b) => (prioridadAbono(a) - prioridadAbono(b)) || (tsMillis(a.createdAt) - tsMillis(b.createdAt)));
-    for (const x of otros) {
-      if (pool <= 0) break;
-      const pay = Math.min(pool, saldoDe(x));
-      const ab = getAbonos(x).slice(); ab.push({ monto: pay, fecha: Date.now(), tipo: "general", medio });
-      cambios[x.id] = ab; pool -= pay;
-    }
-  }
-  const aOtros = excedente - pool;
-  const nuevoCredito = (pool > 0 && cli) ? (Number(cli.creditoFavor) || 0) + pool : null;
-  const avisoExc = () => { if (excedente > 0) alert(`Se aplicó ${COP(paraOrden)} a este pedido` + (aOtros > 0 ? `, ${COP(aOtros)} a otros pedidos pendientes del cliente` : "") + (pool > 0 ? ` y ${COP(pool)} quedó como saldo a favor.` : ".")); };
-
-  if (!FIREBASE_READY) {
-    const i = ORDERS.findIndex(x => x.id === id);
-    ORDERS[i].abonos = abonos; ORDERS[i].abono = total; ORDERS[i].updatedAt = Date.now();
-    Object.keys(cambios).forEach(cid => { const k = ORDERS.findIndex(x => x.id === cid); if (k >= 0) { ORDERS[k].abonos = cambios[cid]; ORDERS[k].abono = cambios[cid].reduce((s, y) => s + (Number(y.monto) || 0), 0); ORDERS[k].updatedAt = Date.now(); } });
-    if (nuevoCredito != null) { const ci = CLIENTS.findIndex(c => c.id === cli.id); if (ci >= 0) CLIENTS[ci].creditoFavor = nuevoCredito; }
-    saveLocal(); renderAllLocal();
-    avisoExc();
-    openOrderModal(id);
-    return;
-  }
+  // El abono se aplica primero a este pedido hasta cubrir su saldo; lo que sobre va a los otros pedidos
+  // pendientes del cliente y, si aún sobra, queda como saldo a favor.
+  const numero = (o.cliente || {}).numero;
+  const work = abonosWork(numero);
+  const antes = sumAb(work[id]);
+  const pool = repartirAbono(numero, work, monto, { primero: id, medio, fecha: Date.now(), gid: "g" + Date.now() + "|" + id });
+  const aEste = sumAb(work[id]) - antes, aOtros = monto - pool - aEste;
   try {
-    const batch = db.batch();
-    batch.update(db.collection("ordenes").doc(id), {
-      abonos, abono: total, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
-    Object.keys(cambios).forEach(cid => batch.update(db.collection("ordenes").doc(cid), {
-      abonos: cambios[cid], abono: cambios[cid].reduce((s, y) => s + (Number(y.monto) || 0), 0), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
-    if (nuevoCredito != null) batch.update(db.collection("clientes").doc(cli.id), { creditoFavor: nuevoCredito });
-    await batch.commit();
-    avisoExc();
-    setTimeout(() => openOrderModal(id), 250);
+    await guardarTrabajoAbonos(numero, work, pool);
+    if (aOtros > 0 || pool > 0) alert(`Se aplicó ${COP(aEste)} a este pedido` + (aOtros > 0 ? `, ${COP(aOtros)} a otros pedidos pendientes del cliente` : "") + (pool > 0 ? ` y ${COP(pool)} quedó como saldo a favor.` : "."));
+    setTimeout(() => openOrderModal(id), FIREBASE_READY ? 250 : 0);
   } catch (e) { alert("No se pudo registrar el abono: " + e.message); }
 }
 
@@ -1534,6 +1546,10 @@ function editAbono(orderId, idx, reopen) {
   const abonos = getAbonos(o);
   if (idx < 0 || idx >= abonos.length) return;
   const a = abonos[idx];
+  // Abono vinculado: su "monto" es el TOTAL que se pagó (lo aplicado a este pedido + lo repartido a otros + el saldo a favor)
+  const grp = a.gid ? ORDERS.flatMap(x => getAbonos(x).filter(e => e.gid === a.gid).map(e => ({ x, e }))) : null;
+  const grupal = !!(grp && (grp.length > 1 || grp.some(g => Number(g.e.credito) > 0)));
+  const totalGrupo = grp ? grp.reduce((s, g) => s + (Number(g.e.monto) || 0) + (Number(g.e.credito) || 0), 0) : Number(a.monto);
   const numero = (o.cliente || {}).numero;
   const hermanos = ORDERS.filter(x => (x.cliente || {}).numero === numero && x.status !== "entregado" || x.id === orderId)
     .filter((x, i, arr) => arr.findIndex(y => y.id === x.id) === i);
@@ -1542,7 +1558,7 @@ function editAbono(orderId, idx, reopen) {
     <h2 style="margin:0 0 4px">Modificar abono</h2>
     <div class="file-note" style="margin-bottom:10px">${fmtDate(a.fecha)} · de "${escapeHtml(o.productName)}"</div>
     <label>Monto (COP)
-      <input type="text" inputmode="numeric" id="aeMonto" value="${fmtThousands(String(a.monto))}" />
+      <input type="text" inputmode="numeric" id="aeMonto" value="${fmtThousands(String(totalGrupo))}" />
     </label>
     <div class="field" style="margin-top:10px"><span class="field-cap">Medio de pago</span>
       <span class="pay-seg">
@@ -1550,7 +1566,8 @@ function editAbono(orderId, idx, reopen) {
         <label class="pay-opt"><input type="radio" name="aeMedio" value="efectivo" ${a.medio === "efectivo" ? "checked" : ""}/><span>💵 Efectivo</span></label>
       </span>
     </div>
-    <label style="margin-top:10px">Asignar este dinero a:
+    ${grupal ? `<div class="file-note" style="margin-top:10px">Este abono se repartió así: ${grp.map(g => COP(g.e.monto) + " en «" + escapeHtml(g.x.productName) + "»").join(", ")}${grp.some(g => Number(g.e.credito) > 0) ? ", " + COP(grp.reduce((s, g) => s + (Number(g.e.credito) || 0), 0)) + " a saldo a favor" : ""}. Al cambiar el monto se <b>vuelve a repartir solo</b>; al eliminarlo se deshace todo (también lo que pasó a otros pedidos o a saldo a favor).</div>` : ""}
+    <label style="margin-top:10px${grupal ? ";display:none" : ""}">Asignar este dinero a:
       <select id="aeDestino">
         ${hermanos.map(x => `<option value="${x.id}" ${x.id === orderId ? "selected" : ""}>${escapeHtml(x.productName)} · ${statusLabel(x.status)} · ${saldoDe(x) > 0 ? "debe " + COP(saldoDe(x)) : "pagado"}</option>`).join("")}
       </select>
@@ -1572,43 +1589,47 @@ function editAbono(orderId, idx, reopen) {
     const nuevoMonto = parseNum(monto.value);
     if (nuevoMonto <= 0) { m.querySelector("#aeMsg").className = "form-msg err"; m.querySelector("#aeMsg").textContent = "Escribe un monto (o usa Eliminar abono)."; return; }
     const medio = readMedio("aeMedio") || a.medio || null;
-    guardarAbonoEditado(orderId, idx, { ...a, monto: nuevoMonto, medio }, m.querySelector("#aeDestino").value).then(refrescar);
+    guardarAbonoEditado(orderId, idx, { ...a, monto: nuevoMonto, medio }, grupal ? orderId : m.querySelector("#aeDestino").value).then(refrescar);
   };
   m.querySelector("#aeEliminar").onclick = () => {
-    if (!confirm("¿Eliminar este abono? El dinero deja de contarse en el pedido.")) return;
+    if (!confirm(grupal ? "¿Eliminar este abono completo? Se deshace también lo que se repartió a otros pedidos y lo que pasó a saldo a favor." : "¿Eliminar este abono? El dinero deja de contarse en el pedido.")) return;
     guardarAbonoEditado(orderId, idx, null, orderId).then(refrescar);
   };
 }
 
 // Aplica el cambio: nuevo=null elimina; destino distinto mueve el abono a otro producto.
+// Si el abono tiene "vínculo" (gid), se DESHACE todo lo que generó (lo repartido a otros pedidos y el
+// saldo a favor) y, si se está cambiando el monto, se vuelve a repartir con el monto correcto.
 async function guardarAbonoEditado(orderId, idx, nuevo, destinoId) {
   const src = ORDERS.find(x => x.id === orderId);
-  const srcAb = getAbonos(src).slice();
-  const cambios = {};   // id -> abonos[]
-  if (nuevo === null) { srcAb.splice(idx, 1); cambios[orderId] = srcAb; }
-  else if (destinoId === orderId) { srcAb[idx] = nuevo; cambios[orderId] = srcAb; }
-  else {
-    const dst = ORDERS.find(x => x.id === destinoId);
-    if (!dst) return;
-    srcAb.splice(idx, 1);
-    cambios[orderId] = srcAb;
-    cambios[destinoId] = [...getAbonos(dst), { ...nuevo, movidoDe: src.productName }];
+  if (!src) return;
+  const numero = (src.cliente || {}).numero;
+  const a = getAbonos(src)[idx];
+  if (!a) return;
+  const work = abonosWork(numero);
+  let creditoDelta = 0;
+  if (a.gid && (nuevo === null || destinoId === orderId)) {
+    let quitado = 0;
+    Object.keys(work).forEach(id => { work[id] = work[id].filter(e => { if (e.gid === a.gid) { quitado += Number(e.credito) || 0; return false; } return true; }); });
+    let pool = 0;
+    if (nuevo !== null) {
+      const prim = a.gid.split("|")[1];
+      pool = repartirAbono(numero, work, nuevo.monto, { primero: prim && prim !== "gen" ? prim : null, medio: nuevo.medio, fecha: a.fecha, gid: a.gid, tipo: a.tipo });
+    }
+    creditoDelta = pool - quitado;
+  } else {
+    const arr = work[orderId];
+    if (nuevo === null) { arr.splice(idx, 1); if (a.tipo === "credito") creditoDelta = Number(a.monto) || 0; }
+    else if (destinoId === orderId) { arr[idx] = nuevo; if (a.tipo === "credito") creditoDelta = (Number(a.monto) || 0) - (Number(nuevo.monto) || 0); }
+    else {
+      const dst = ORDERS.find(x => x.id === destinoId);
+      if (!dst || !work[destinoId]) return;
+      arr.splice(idx, 1);
+      work[destinoId].push({ ...nuevo, movidoDe: src.productName });
+    }
   }
-  const tot = arr => arr.reduce((s, x) => s + (Number(x.monto) || 0), 0);
-  if (!FIREBASE_READY) {
-    Object.keys(cambios).forEach(id => {
-      const i = ORDERS.findIndex(x => x.id === id);
-      if (i >= 0) { ORDERS[i].abonos = cambios[id]; ORDERS[i].abono = tot(cambios[id]); ORDERS[i].updatedAt = Date.now(); }
-    });
-    saveLocal(); renderAllLocal();
-    return;
-  }
-  try {
-    const batch = db.batch();
-    Object.keys(cambios).forEach(id => batch.update(db.collection("ordenes").doc(id), {
-      abonos: cambios[id], abono: tot(cambios[id]), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
-    await batch.commit();
-  } catch (e) { alert("No se pudo modificar el abono: " + e.message); }
+  try { await guardarTrabajoAbonos(numero, work, creditoDelta); }
+  catch (e) { alert("No se pudo modificar el abono: " + e.message); }
 }
 
 async function advanceStatus(o) {
@@ -2370,7 +2391,7 @@ function openClientAccount(numero) {
     <div class="detail-section-title">Resumen</div>
     <div class="detail-row"><span class="k">Total productos (${q.orders.length})</span><span>${COP(q.valor)}</span></div>
     ${abonadoRow}
-    ${q.creditoStored > 0 ? `<div class="detail-row"><span class="k">Saldo a favor del cliente (sin aplicar a un pedido)</span><span style="color:var(--green,#16a34a)">− ${COP(q.creditoStored)}</span></div>` : ""}
+    ${q.creditoStored > 0 || isAdminRole() ? `<div class="detail-row"><span class="k">Saldo a favor del cliente (sin aplicar a un pedido)</span><span style="color:var(--green,#16a34a)">${q.creditoStored > 0 ? "− " : ""}${COP(q.creditoStored)} ${isAdminRole() ? `<button class="mini-btn" id="corregirCreditoBtn" type="button" title="Corregir el saldo a favor">✎</button>` : ""}</span></div>` : ""}
     ${saldoLine}
 
     ${q.creditoStored > 0 && pendientes.length ? `<div class="file-note" style="margin:6px 0"><b>¿Por qué el total es menor que lo que debe cada pedido?</b><br>Los pedidos suman ${COP(q.deuda)} de deuda, pero el cliente tiene ${COP(q.creditoStored)} a favor (dinero que pagó de más antes y no se había aplicado a un pedido). Total: ${COP(q.deuda)} − ${COP(q.creditoStored)} = <b>${COP(q.saldo)}</b>. Al pulsar el botón, ese dinero se descuenta de los pedidos y todo queda igual en ambos lados.</div><button class="btn-secondary" id="aplicarCreditoBtn" type="button">✅ Aplicar saldo a favor a los pedidos pendientes</button>` : ""}
@@ -2396,6 +2417,8 @@ function openClientAccount(numero) {
   const inp = m.querySelector("#abonoGeneralInput");
   if (inp) inp.addEventListener("input", e => { e.target.value = fmtThousands(e.target.value); });
   m.querySelector("#aplicarAbonoGeneral").addEventListener("click", () => aplicarAbonoGeneral(numero));
+  const ccb = m.querySelector("#corregirCreditoBtn");
+  if (ccb) ccb.addEventListener("click", () => corregirCredito(numero));
   const acb = m.querySelector("#aplicarCreditoBtn");
   if (acb) acb.addEventListener("click", () => aplicarCreditoCuenta(numero));
   m.querySelectorAll("[data-acc-edit]").forEach(b => b.addEventListener("click", () => {
@@ -2405,6 +2428,22 @@ function openClientAccount(numero) {
   m.querySelector("#accountPrintBtn").addEventListener("click", () => printAccountInvoice(numero));
   const wab = m.querySelector("#accountWaBtn");
   if (wab) wab.addEventListener("click", () => whatsappAccountInvoice(numero));
+}
+
+// Corrige a mano el saldo a favor guardado de un cliente (solo admin), por si quedó un valor que no es real
+async function corregirCredito(numero) {
+  const q = cuentaCliente(numero);
+  if (!q.cli.id) return;
+  const txt = prompt(`Saldo a favor actual: ${COP(q.creditoStored)}\n\nEscribe el valor CORRECTO del saldo a favor (0 si no tiene):`, String(q.creditoStored));
+  if (txt === null) return;
+  const nuevo = Math.max(0, parseNum(txt) || 0);
+  if (nuevo === q.creditoStored) return;
+  if (!confirm(`El saldo a favor pasará de ${COP(q.creditoStored)} a ${COP(nuevo)}. ¿Confirmar?`)) return;
+  try {
+    if (!FIREBASE_READY) { const ci = CLIENTS.findIndex(c => c.id === q.cli.id); if (ci >= 0) CLIENTS[ci].creditoFavor = nuevo; saveLocal(); renderAllLocal(); }
+    else await db.collection("clientes").doc(q.cli.id).update({ creditoFavor: nuevo });
+    setTimeout(() => openClientAccount(numero), 300);
+  } catch (e) { alert("No se pudo corregir: " + e.message); }
 }
 
 // Aplica el saldo a favor guardado del cliente a sus pedidos pendientes (mismo orden que el abono general).
@@ -2444,7 +2483,6 @@ async function aplicarCreditoCuenta(numero) {
 
 // Reparte un abono general entre los pedidos pendientes; el sobrante → saldo a favor
 async function aplicarAbonoGeneral(numero) {
-  const m = document.getElementById("accountModal");
   const monto = parseNum(document.getElementById("abonoGeneralInput").value);
   const msg = document.getElementById("accountMsg"); msg.className = "form-msg";
   if (!monto) { msg.className = "form-msg err"; msg.textContent = "Escribe el monto del abono."; return; }
@@ -2452,36 +2490,11 @@ async function aplicarAbonoGeneral(numero) {
   const medio = readMedio("abonoGeneralMedio");
   if (!medio) { msg.className = "form-msg err"; msg.textContent = "Elige cómo pagó: Transferencia o Efectivo."; return; }
 
-  const q = cuentaCliente(numero);
-  // Orden: 1° en Cúcuta, 2° viajando, 3° por comprar; dentro de cada grupo, el más antiguo primero
-  const pendientes = q.orders.filter(o => saldoDe(o) > 0)
-    .sort((a, b) => (prioridadAbono(a) - prioridadAbono(b)) || (tsMillis(a.createdAt) - tsMillis(b.createdAt)));
-  let pool = monto;
-  const cambios = [];   // { id, abonos, total }
-  for (const o of pendientes) {
-    if (pool <= 0) break;
-    const s = saldoDe(o);
-    const pay = Math.min(pool, s);
-    if (pay <= 0) continue;
-    const abonos = getAbonos(o).slice();
-    abonos.push({ monto: pay, fecha: Date.now(), tipo: "general", medio });
-    cambios.push({ id: o.id, abonos, total: abonos.reduce((a, x) => a + (Number(x.monto) || 0), 0) });
-    pool -= pay;
-  }
-  const nuevoCredito = Number(q.creditoStored || 0) + pool;   // sobrante → saldo a favor
-
+  // Orden: 1° en Cúcuta, 2° viajando, 3° por empacar, 4° por comprar; dentro de cada grupo, el más antiguo primero
+  const work = abonosWork(numero);
+  const pool = repartirAbono(numero, work, monto, { primero: null, medio, fecha: Date.now(), gid: "g" + Date.now() + "|gen", tipo: "general" });
   try {
-    if (!FIREBASE_READY) {
-      cambios.forEach(ch => { const i = ORDERS.findIndex(o => o.id === ch.id); if (i >= 0) { ORDERS[i].abonos = ch.abonos; ORDERS[i].abono = ch.total; } });
-      if (q.cli.id) { const ci = CLIENTS.findIndex(c => c.id === q.cli.id); if (ci >= 0) CLIENTS[ci].creditoFavor = nuevoCredito; }
-      saveLocal(); renderAllLocal();
-    } else {
-      const batch = db.batch();
-      cambios.forEach(ch => batch.update(db.collection("ordenes").doc(ch.id), {
-        abonos: ch.abonos, abono: ch.total, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }));
-      if (q.cli.id) batch.update(db.collection("clientes").doc(q.cli.id), { creditoFavor: nuevoCredito });
-      await batch.commit();
-    }
+    await guardarTrabajoAbonos(numero, work, pool);
     msg.className = "form-msg ok";
     msg.textContent = pool > 0
       ? `✓ Abono aplicado. Quedan ${COP(pool)} como saldo a favor.`
@@ -2709,6 +2722,7 @@ function setupHistorialTabs() {
   d.addEventListener("change", renderComprasPorFecha);
   h.addEventListener("change", renderComprasPorFecha);
   document.getElementById("comprasHoy").addEventListener("click", () => { d.value = h.value = ymd(Date.now()); renderComprasPorFecha(); });
+  document.getElementById("comprasExport").addEventListener("click", exportComprasPorFecha);
   document.getElementById("comprasAyer").addEventListener("click", () => { d.value = h.value = ymd(Date.now() - 86400000); renderComprasPorFecha(); });
 }
 function renderHistorialTabs() {
@@ -2789,6 +2803,40 @@ function renderCajasRecibidas() {
 }
 
 // Productos comprados en un rango de fechas (Desde - Hasta)
+// Compras dentro del rango Desde/Hasta elegido (ordenadas por fecha de compra)
+function comprasEnRango() {
+  let desde = document.getElementById("comprasDesde").value;
+  let hasta = document.getElementById("comprasHasta").value;
+  if (!desde && !hasta) return { desde: "", hasta: "", lista: [] };
+  if (!desde) desde = hasta;
+  if (!hasta) hasta = desde;
+  if (desde > hasta) { const t = desde; desde = hasta; hasta = t; }
+  const lista = ORDERS.filter(o => compraTs(o) && ymd(compraTs(o)) >= desde && ymd(compraTs(o)) <= hasta)
+    .sort((a, b) => compraTs(a) - compraTs(b));
+  return { desde, hasta, lista };
+}
+// Excel de las compras del rango: producto, precio, fecha de compra y si el cliente debe o no
+function exportComprasPorFecha() {
+  const { desde, hasta, lista } = comprasEnRango();
+  if (!lista.length) { alert("No hay compras en el rango elegido para exportar."); return; }
+  const isAdmin = CURRENT.role === "admin";
+  const rows = lista.map(o => {
+    const c = o.cliente || {}; const s = Math.max(0, saldoDe(o));
+    const r = {
+      "Fecha de compra": fmtDateDMY(compraTs(o)),
+      "N° cliente": c.numero ?? "", Cliente: c.nombre || "",
+      Producto: o.productName, Tienda: o.tienda || "",
+      Tipo: o.tipoCompra === "online" ? "Online" : o.tipoCompra === "directa" ? "Directa" : "Tienda",
+      "Precio (COP)": o.valor || 0, Abonado: abonoTotal(o),
+      "¿Debe?": s > 0 ? "Sí" : "No", "Saldo que debe": s,
+      "Estado hoy": statusLabel(o.status),
+    };
+    if (isAdmin) r["Costo USD"] = o.costoUsd || 0;
+    return r;
+  });
+  downloadXlsx(rows, "Compras", `compras_${desde}_a_${hasta}`);
+}
+
 function renderComprasPorFecha() {
   const wrap = document.getElementById("comprasWrap");
   let desde = document.getElementById("comprasDesde").value;
@@ -2851,6 +2899,7 @@ function abonosDelDia(day) {
   ORDERS.forEach(o => getAbonos(o).forEach(a => {
     if (a.tipo === "credito") return;
     if (a.fecha && ymd(a.fecha) === day) out.push({ o, a });
+    if (a.fecha && ymd(a.fecha) === day && Number(a.credito) > 0) out.push({ o, a: { monto: a.credito, fecha: a.fecha, medio: a.medio, extra: true } });
   }));
   return out;
 }
@@ -2946,7 +2995,7 @@ function renderArqueo() {
       <tbody>${abonos.map(({ o, a }) => { const c = o.cliente || {}; return `
         <tr class="hist-row" data-id="${o.id}">
           <td>${new Date(tsMillis(a.fecha)).toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })}</td>
-          <td>#${c.numero ?? "—"} ${escapeHtml(c.nombre || "")}</td><td>${escapeHtml(o.productName)}</td>
+          <td>#${c.numero ?? "—"} ${escapeHtml(c.nombre || "")}</td><td>${a.extra ? "Saldo a favor (sobrante)" : escapeHtml(o.productName)}</td>
           <td>${medioLabel(a.medio)}</td><td>${COP(a.monto)}</td></tr>`; }).join("")}
       </tbody></table>` : `<div class="empty-box">No se registraron abonos el ${diaCorto(arqDay)}.</div>`;
 
