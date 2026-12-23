@@ -62,10 +62,16 @@ const DEPARTAMENTOS = [
 ];
 
 /* ---------- Utilidades de formato ---------- */
-const COP = n => "$" + (Number(n) || 0).toLocaleString("es-CO");
+const COP = n => "$" + NF_CO.format(Number(n) || 0);
 const onlyDigits = s => (s || "").toString().replace(/\D/g, "");
 const parseNum = s => Number(onlyDigits(s)) || 0;
 const fmtThousands = s => { const d = onlyDigits(s); return d ? Number(d).toLocaleString("es-CO") : ""; };
+// Formateadores reutilizados: crear uno por cada fecha/valor es muy lento en celulares
+const NF_CO = new Intl.NumberFormat("es-CO");
+const DF_FECHA = new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "short", year: "numeric" });
+const DF_HORA = new Intl.DateTimeFormat("es-CO", { hour: "2-digit", minute: "2-digit" });
+const DF_DIA = new Intl.DateTimeFormat("es-CO", { weekday: "long", day: "2-digit", month: "long", year: "numeric" });
+const DF_DMY = new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "2-digit", year: "numeric" });
 const tsMillis = ts => {
   if (!ts) return 0;
   if (ts.toDate) return ts.toDate().getTime();
@@ -75,12 +81,11 @@ const tsMillis = ts => {
 const fmtDate = ts => {
   const m = tsMillis(ts); if (!m) return "";
   const d = new Date(m);
-  return d.toLocaleDateString("es-CO", { day: "2-digit", month: "short", year: "numeric" }) +
-         " " + d.toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" });
+  return DF_FECHA.format(d) + " " + DF_HORA.format(d);
 };
 const fmtDay = ts => {
   const m = tsMillis(ts); if (!m) return "Sin fecha";
-  return new Date(m).toLocaleDateString("es-CO", { weekday: "long", day: "2-digit", month: "long", year: "numeric" });
+  return DF_DIA.format(new Date(m));
 };
 const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 // Fecha y hora actual (para el momento de imprimir la factura)
@@ -92,7 +97,7 @@ const fmtPrintNow = () => {
 // Fecha corta DD/MM/AAAA (para mostrar en la tarjeta cuándo se creó la orden)
 const fmtDateDMY = ts => {
   const m = tsMillis(ts); if (!m) return "";
-  return new Date(m).toLocaleDateString("es-CO", { day: "2-digit", month: "2-digit", year: "numeric" });
+  return DF_DMY.format(new Date(m));
 };
 // Días en el proceso "Por despachar" (máx. 15 días de espera)
 const DIAS_MAX_DESPACHO = 15;
@@ -238,7 +243,6 @@ function showApp() {
   } else {
     // Ya había datos cargados (p. ej. cambio de usuario): redibuja con el rol actual
     renderAll();
-    renderClientsTable();
   }
 }
 function showLogin() {
@@ -347,7 +351,7 @@ function startListeners() {
     .onSnapshot(snap => {
       CLIENTS = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(c => !c.id.startsWith("_"));
       renderClientDatalist();
-      renderClientsTable();
+      if (currentView === "clientes") renderClientsTable();
     }, err => console.error("Clientes:", err));
 }
 
@@ -367,8 +371,9 @@ function connBanner(msg) {
 }
 
 function renderAll() {
-  renderBoard(); renderStats();
-  // Historial y Dashboard son pesados: solo se redibujan si es la vista activa
+  // Solo se redibuja la vista activa; las demás se dibujan al entrar en ellas (showView)
+  if (currentView === "tablero") { renderBoard(); renderStats(); }
+  if (currentView === "clientes") renderClientsTable();
   if (currentView === "historial") renderHistorialTabs();
   if (currentView === "dashboard") renderDashboard();
   if (currentView === "arqueo") renderArqueo();
@@ -384,7 +389,7 @@ function lsGet(key, def) {
 function lsSet(key, val) { localStorage.setItem(key, JSON.stringify(val)); }
 function saveLocal() { lsSet("armadiusa_orders", ORDERS); lsSet("armadiusa_clients", CLIENTS); }
 function renderAllLocal() {
-  renderAll(); renderClientDatalist(); renderClientsTable();
+  renderAll(); renderClientDatalist();
 }
 function newLocalId() { return "loc_" + Date.now() + "_" + Math.random().toString(36).slice(2); }
 
@@ -521,7 +526,8 @@ function showView(view) {
   document.querySelectorAll(".view").forEach(v => v.classList.add("hidden"));
   document.getElementById("view-" + view).classList.remove("hidden");
   if (view === "nueva" && !editingOrderId) resetOrderForm();
-  // Redibujar la vista pesada solo al entrar en ella
+  // Redibujar cada vista al entrar en ella
+  if (view === "tablero") { renderBoard(); renderStats(); }
   if (view === "historial") renderHistorialTabs();
   if (view === "dashboard") renderDashboard();
   if (view === "arqueo") renderArqueo();
@@ -568,11 +574,12 @@ function applyColSearch(colKey) {
   const colEl = [...document.querySelectorAll("#board .col")].find(c => c.dataset.status === colKey);
   if (!colEl) return;
   const colOrders = getFilteredOrders().filter(o => o.status === colKey);
+  const porId = new Map(colOrders.map(o => [o.id, o]));
 
   // Tarjetas sueltas (columnas sin agrupar y cajas sin guía)
   const body = colEl.querySelector(".col-body");
   if (body) body.querySelectorAll(":scope > .card").forEach(card => {
-    const o = ORDERS.find(x => x.id === card.dataset.id);
+    const o = porId.get(card.dataset.id);
     card.style.display = orderMatches(o, q) ? "" : "none";
   });
 
@@ -590,7 +597,7 @@ function applyColSearch(colKey) {
     g.style.display = match ? "" : "none";
     // Si el grupo está abierto, filtra también sus tarjetas internas
     g.querySelectorAll(".card").forEach(card => {
-      const o = ORDERS.find(x => x.id === card.dataset.id);
+      const o = porId.get(card.dataset.id);
       card.style.display = orderMatches(o, q) ? "" : "none";
     });
   });
@@ -840,7 +847,7 @@ function renderBoard() {
   // Búsqueda por columna
   board.querySelectorAll(".col-search").forEach(inp =>
     inp.addEventListener("input", () => { colSearch[inp.dataset.col] = inp.value; applyColSearch(inp.dataset.col); }));
-  Object.keys(colSearch).forEach(applyColSearch);
+  Object.keys(colSearch).filter(k => (colSearch[k] || "").trim()).forEach(applyColSearch);
 
   // Restaurar el scroll para que no salte al inicio al abrir/cerrar una caja
   board.querySelectorAll(".col").forEach(c => {
@@ -2140,8 +2147,19 @@ function renderClientDatalist() {
 }
 
 // Fechas de compra (creación de pedidos) de un cliente, más reciente primero
+// Pedidos de un cliente. El índice se arma una vez por dibujado (lo invalida renderClientsTable)
+let idxCliente = null;
+function pedidosDeCliente(numero) {
+  if (!idxCliente) return ORDERS.filter(o => (o.cliente || {}).numero === numero);
+  return idxCliente.get(numero) || [];
+}
+function indexarPorCliente() {
+  const m = new Map();
+  ORDERS.forEach(o => { const n = (o.cliente || {}).numero; if (m.has(n)) m.get(n).push(o); else m.set(n, [o]); });
+  return m;
+}
 function comprasDeCliente(numero) {
-  return ORDERS.filter(o => (o.cliente || {}).numero === numero).map(o => tsMillis(o.createdAt)).filter(Boolean).sort((a, b) => b - a);
+  return pedidosDeCliente(numero).map(o => tsMillis(o.createdAt)).filter(Boolean).sort((a, b) => b - a);
 }
 // Clientes que cumplen búsqueda de texto + filtro "compraron entre fechas"
 function clientesFiltrados() {
@@ -2158,6 +2176,10 @@ function clientesFiltrados() {
 }
 
 function renderClientsTable() {
+  idxCliente = indexarPorCliente();
+  try { dibujarTablaClientes(); } finally { idxCliente = null; }
+}
+function dibujarTablaClientes() {
   const list = clientesFiltrados();
   const filtrando = !!(document.getElementById("cliBuyFrom").value || document.getElementById("cliBuyTo").value);
   const cnt = document.getElementById("cliBuyCount");
@@ -2190,6 +2212,7 @@ function renderClientsTable() {
           <td><button class="mini-btn ver" data-ver="${c.numero}">Ver (${cuenta.count})</button></td>
           <td><div class="user-actions">
             <button class="mini-btn cuenta" data-cuenta="${c.numero}">💳 Cuenta</button>
+            <button class="mini-btn" data-hist="${c.numero}">🕘 Historial</button>
             <button class="mini-btn" data-edit="${c.id}">Editar</button>
             ${isAdmin ? `<button class="mini-btn del" data-del="${c.id}">Eliminar</button>` : ""}
           </div></td>
@@ -2202,7 +2225,14 @@ function renderClientsTable() {
     b.addEventListener("click", () => {
       clientFilter = Number(b.dataset.ver);
       showView("tablero");
-      renderBoard();
+    }));
+
+  // Historial del cliente → todos sus pedidos (en proceso y entregados)
+  document.querySelectorAll("[data-hist]").forEach(b =>
+    b.addEventListener("click", () => {
+      document.getElementById("searchHistorial").value = "#" + b.dataset.hist;
+      histTab = "entregados"; histMax = HIST_PAGINA;
+      showView("historial");
     }));
 
   document.querySelectorAll("[data-cuenta]").forEach(b =>
@@ -2315,7 +2345,7 @@ async function saveClientEdit() {
    queda como "saldo a favor" para futuras compras. Factura general de todo.
    ============================================================ */
 function cuentaCliente(numero) {
-  const allOrders = ORDERS.filter(o => (o.cliente || {}).numero === numero);
+  const allOrders = pedidosDeCliente(numero);
   const orders = allOrders.filter(o => !isArchived(o));
   // "En proceso" = todavía no entregado. El botón "Ver (N)" de Clientes cuenta esto,
   // para que coincida con lo que realmente se ve al abrir "Ver pedidos" en el tablero.
@@ -2527,7 +2557,11 @@ const USERS_DOC = () => db.collection("clientes").doc("_appconfig");
 function startUsuariosListener() {
   USERS_DOC().onSnapshot(doc => {
     const u = (doc.exists && doc.data() && doc.data().usuarios) ? doc.data().usuarios : {};
-    if (!u || Object.keys(u).length === 0) { seedDefaultUsers(); return; }
+    if (!u || Object.keys(u).length === 0) {
+      // Sin internet la copia local puede venir vacía: no pisar las claves guardadas con las de fábrica
+      if (!doc.metadata.fromCache) seedDefaultUsers();
+      return;
+    }
     USERS = u;
     if (CURRENT.user && USERS[CURRENT.user]) CURRENT.role = USERS[CURRENT.user].role;
     renderUsuarios();
@@ -2645,66 +2679,87 @@ async function eliminarUsuario(u) {
 /* ============================================================
    HISTORIAL (entregados de días anteriores)
    ============================================================ */
+const HIST_PAGINA = 100;      // pedidos entregados que se dibujan de una vez
+let histMax = HIST_PAGINA;
 function setupHistorial() {
-  document.getElementById("searchHistorial").addEventListener("input", renderHistorial);
+  let espera = null;
+  document.getElementById("searchHistorial").addEventListener("input", () => {
+    clearTimeout(espera);     // espera a que termine de escribir
+    espera = setTimeout(() => { histMax = HIST_PAGINA; renderHistorial(); }, 200);
+  });
+}
+function histTablaHTML(items, conEstado) {
+  return `<div class="table-wrap">
+    <table>
+      <thead><tr><th>N°</th><th>Cliente</th><th>Producto</th>${conEstado ? "<th>Estado</th>" : ""}<th>Ciudad</th><th>Guía</th><th>Valor</th><th>Saldo</th></tr></thead>
+      <tbody>
+        ${items.map(o => {
+          const c = o.cliente || {}; const saldo = saldoDe(o);
+          return `<tr class="hist-row" data-id="${o.id}">
+            <td>#${c.numero ?? "—"}</td>
+            <td>${escapeHtml(c.nombre || "")}</td>
+            <td>${escapeHtml(o.productName)}</td>
+            ${conEstado ? `<td><span class="status-pill st-${o.status}">${statusLabel(o.status)}</span></td>` : ""}
+            <td>${escapeHtml(c.ciudad || "")}</td>
+            <td>${escapeHtml(o.guia || (o.tipoEnvio === "domicilio" ? "Domicilio" : ""))}</td>
+            <td>${COP(o.valor)}</td>
+            <td>${saldo > 0 ? COP(saldo) : "Pagado ✓"}</td>
+          </tr>`; }).join("")}
+      </tbody>
+    </table>
+  </div>`;
 }
 function renderHistorial() {
   const wrap = document.getElementById("historialWrap");
   if (!wrap) return;
   const q = document.getElementById("searchHistorial").value.toLowerCase().trim();
-  let list = ORDERS.filter(isArchived);
-  if (q) list = list.filter(o => {
-    const c = o.cliente || {};
-    return [o.productName, c.nombre, "#" + c.numero, c.ciudad, o.guia]
-      .filter(Boolean).join(" ").toLowerCase().includes(q);
-  });
+  const list = ORDERS.filter(o => isArchived(o) && orderMatches(o, q));
+  // Al buscar, también aparecen los pedidos que siguen en el tablero, para poder ver su recorrido
+  const activos = q ? ORDERS.filter(o => !isArchived(o) && orderMatches(o, q)) : [];
 
-  if (!list.length) {
-    wrap.innerHTML = `<div class="empty-box">Aún no hay pedidos en el historial.</div>`;
+  if (!list.length && !activos.length) {
+    wrap.innerHTML = `<div class="empty-box">${q ? "Ningún pedido coincide con la búsqueda." : "Aún no hay pedidos en el historial."}</div>`;
     return;
   }
 
-  // Agrupar por día de entrega
+  let html = "";
+  if (activos.length) html += `
+    <div class="hist-day">
+      <div class="hist-day-head">
+        <span>En el tablero</span>
+        <span class="hist-count">${activos.length} pedido(s)${activos.length > histMax ? ` · se muestran ${histMax}` : ""}</span>
+      </div>
+      ${histTablaHTML(activos.slice(0, histMax), true)}
+    </div>`;
+
+  // Agrupar por día de entrega (hora local)
   const groups = {};
   list.forEach(o => {
-    const m = tsMillis(o.historial && o.historial.entregado);
-    const key = new Date(m).toISOString().slice(0, 10);
+    const key = ymd(o.historial.entregado);
     (groups[key] = groups[key] || []).push(o);
   });
-  const days = Object.keys(groups).sort().reverse();
-
-  wrap.innerHTML = days.map(day => {
+  let n = 0;
+  for (const day of Object.keys(groups).sort().reverse()) {
+    if (n >= histMax) break;      // siempre días completos, para que el total del día sea correcto
     const items = groups[day];
-    const totalDia = items.reduce((a, o) => a + (o.valor || 0), 0);
-    return `
+    n += items.length;
+    html += `
       <div class="hist-day">
         <div class="hist-day-head">
           <span>${fmtDay(items[0].historial.entregado)}</span>
-          <span class="hist-count">${items.length} pedido(s) · ${COP(totalDia)}</span>
+          <span class="hist-count">${items.length} pedido(s) · ${COP(items.reduce((s, o) => s + (o.valor || 0), 0))}</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>N°</th><th>Cliente</th><th>Producto</th><th>Ciudad</th><th>Guía</th><th>Valor</th><th>Saldo</th></tr></thead>
-            <tbody>
-              ${items.map(o => {
-                const c = o.cliente || {}; const saldo = saldoDe(o);
-                return `<tr class="hist-row" data-id="${o.id}">
-                  <td>#${c.numero ?? "—"}</td>
-                  <td>${escapeHtml(c.nombre || "")}</td>
-                  <td>${escapeHtml(o.productName)}</td>
-                  <td>${escapeHtml(c.ciudad || "")}</td>
-                  <td>${escapeHtml(o.guia || (o.tipoEnvio === "domicilio" ? "Domicilio" : ""))}</td>
-                  <td>${COP(o.valor)}</td>
-                  <td>${saldo > 0 ? COP(saldo) : "Pagado ✓"}</td>
-                </tr>`; }).join("")}
-            </tbody>
-          </table>
-        </div>
+        ${histTablaHTML(items, false)}
       </div>`;
-  }).join("");
+  }
+  if (n < list.length || activos.length > histMax)
+    html += `<button class="btn-secondary" id="histMasBtn" type="button">Ver más (${n} de ${list.length} entregados)</button>`;
+  wrap.innerHTML = html;
 
   wrap.querySelectorAll(".hist-row").forEach(r =>
     r.addEventListener("click", () => openOrderModal(r.dataset.id)));
+  const mas = document.getElementById("histMasBtn");
+  if (mas) mas.addEventListener("click", () => { histMax += HIST_PAGINA; renderHistorial(); });
 }
 
 /* ============================================================
@@ -2763,24 +2818,23 @@ function renderCajasRecibidas() {
     const recibidos = c.items.filter(llegoAColombia).map(o => tsMillis(o.historial && o.historial.recibido_col)).filter(Boolean);
     c.recibidaTs = recibidos.length ? Math.min(...recibidos) : 0;
     return c;
-  }).filter(c => c.recibidaTs && c.recibidaTs >= limite);
+  }).filter(c => c.recibidaTs && (q || c.recibidaTs >= limite));   // al buscar, también las más antiguas
 
   if (q) lista = lista.filter(c =>
     (c.guia + " " + c.items.map(o => [o.productName, (o.cliente || {}).nombre].join(" ")).join(" ")).toLowerCase().includes(q));
   lista.sort((a, b) => b.recibidaTs - a.recibidaTs);
 
   if (!lista.length) {
-    wrap.innerHTML = `<div class="empty-box">No hay cajas recibidas en los últimos ${DIAS_CAJA_HISTORIAL} días.</div>`;
+    wrap.innerHTML = `<div class="empty-box">${q ? "Ninguna caja recibida coincide con la búsqueda." : `No hay cajas recibidas en los últimos ${DIAS_CAJA_HISTORIAL} días.`}</div>`;
     return;
   }
   wrap.innerHTML = lista.map((c, ci) => {
-    const restantes = Math.max(0, DIAS_CAJA_HISTORIAL - Math.floor((Date.now() - c.recibidaTs) / 86400000));
     return `
     <div class="caja-hist">
       <div class="caja-hist-head" data-ci="${ci}">
         <span class="box-caret">▸</span>
         <span class="caja-hist-name">📦 ${c.fecha ? fmtDayShort(c.fecha) + " · " : ""}${escapeHtml(c.guia)}
-          <small>Recibida en Colombia el ${fmtDateDMY(c.recibidaTs)} · se conserva ${restantes} día(s) más</small></span>
+          <small>Recibida en Colombia el ${fmtDateDMY(c.recibidaTs)}</small></span>
         <span class="box-count">${c.items.length}</span>
       </div>
       <div class="caja-hist-items hidden">
